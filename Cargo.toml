@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/runtime-core",
+    "crates/runtime-network",
+    "crates/runtime-filesystem",
+    "crates/runtime-process",
+    "crates/runtime-distribution",
+    "crates/runtime-session",
+    "crates/runtime-graphics",
+    "crates/runtime-input",
+    "crates/runtime-audio",
+    "crates/runtime-android",
+    "crates/rt-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.80"
+
+[workspace.dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+flate2 = "1"
+tar = "0.4"
+walkdir = "2"
+libc = "0.2"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+jni = "0.21"
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 1

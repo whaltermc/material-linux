@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded window, inspired by a tiling desktop -->
+    <path
+        android:fillColor="#FFB7F0D2"
+        android:pathData="M32,34 h20 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-20 a4,4 0 0 1 -4,-4 v-14 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#FFE9F7EF"
+        android:pathData="M58,34 h18 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-18 a4,4 0 0 1 -4,-4 v-8 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#FF8FD9B6"
+        android:pathData="M58,54 h18 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-18 a4,4 0 0 1 -4,-4 v-14 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#FFE9F7EF"
+        android:pathData="M32,60 h16 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-16 a4,4 0 0 1 -4,-4 v-8 a4,4 0 0 1 4,-4 z" />
+</vector>

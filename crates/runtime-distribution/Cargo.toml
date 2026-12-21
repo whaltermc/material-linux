@@ -1,0 +1,17 @@
+[package]
+name = "runtime-distribution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+runtime-core = { path = "../runtime-core" }
+runtime-filesystem = { path = "../runtime-filesystem" }
+runtime-network = { path = "../runtime-network" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+flate2.workspace = true
+tar.workspace = true

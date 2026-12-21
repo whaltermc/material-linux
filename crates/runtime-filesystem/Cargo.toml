@@ -1,0 +1,15 @@
+[package]
+name = "runtime-filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+runtime-core = { path = "../runtime-core" }
+flate2.workspace = true
+tar.workspace = true
+walkdir.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
