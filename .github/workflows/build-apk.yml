@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - bootstrap/ready
+      - bootstrap/update.url
+      - bootstrap/update.sha256
   workflow_dispatch:
 
 permissions:
@@ -15,6 +17,24 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Apply pending source update
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f bootstrap/update.url ] && [ -f bootstrap/update.sha256 ]; then
+            URL="$(tr -d '[:space:]' < bootstrap/update.url)"
+            SHA="$(tr -d '[:space:]' < bootstrap/update.sha256)"
+            curl -fsSL --retry 5 -o /tmp/update.tar.xz "$URL"
+            echo "$SHA  /tmp/update.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/update.tar.xz -C .
+            rm -rf bootstrap
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Apply Milestone 3 source (PTY sessions, progress and cancel, foreground service)" || true
+            git push || true
+          fi
 
       - name: Import source
         shell: bash
@@ -96,8 +116,10 @@ jobs:
           set -euo pipefail
           NOTES="Debug APK (arm64-v8a, minSdk 28, targetSdk 35) built by GitHub Actions from this commit.
 
-          Includes the Rust runtime (Milestones 1-2: rootless PRoot backend and distribution manager) and the Material You app. The compositor, graphics, input, audio and external display bridges are not implemented yet. See docs/LIMITATIONS.md."
-          if ! gh release view v0.1.0-debug >/dev/null 2>&1; then
+          Includes the Rust runtime (Milestones 1-3: rootless PRoot backend, distribution manager, PTY terminal sessions, progress with cancel) and the Material You app with a foreground service for long operations. The compositor, graphics, input, audio and external display bridges are not implemented yet. See docs/LIMITATIONS.md."
+          if gh release view v0.1.0-debug >/dev/null 2>&1; then
+            gh release edit v0.1.0-debug --notes "$NOTES"
+          else
             gh release create v0.1.0-debug --title "Material Linux 0.1.0 (debug APK)" --notes "$NOTES" --target "$GITHUB_SHA"
           fi
           gh release upload v0.1.0-debug dist/material-linux-debug.apk --clobber
