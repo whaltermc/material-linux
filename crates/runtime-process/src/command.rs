@@ -370,6 +370,15 @@ fn make_command(plan: &CommandPlan) -> Command {
     cmd
 }
 
+/// Build the host command and prepare the chroot bind mounts, if needed.
+pub(crate) fn prepared_command(spec: &LaunchSpec) -> Result<Command> {
+    let plan = build_command(spec)?;
+    if spec.backend == BackendKind::Chroot {
+        crate::backend::prepare_chroot_mounts(spec)?;
+    }
+    Ok(make_command(&plan))
+}
+
 /// Spawn a process and connect it to the caller's standard streams.
 pub fn spawn_interactive(spec: &LaunchSpec) -> Result<Child> {
     let plan = build_command(spec)?;

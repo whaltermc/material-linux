@@ -244,7 +244,7 @@ pub fn inspect_desktop_readiness(rootfs: &Path, host: HostDesktopRequirements) -
     }
     let can_start_desktop = false;
     let assessment = if reasons.is_empty() {
-        "Compositor candidates are installed and the host checks passed, but the desktop launch path is not implemented yet (Milestone 3-4). A shell session works today.".to_string()
+        "Compositor candidates are installed and the host checks passed, but the desktop launch path is not implemented yet (Milestone 4-5). A shell session works today.".to_string()
     } else {
         format!(
             "A desktop session cannot start yet: {}. A shell session works today.",

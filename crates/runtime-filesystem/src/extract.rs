@@ -50,7 +50,7 @@ pub fn extract_archive(
     fs::create_dir_all(dest)?;
 
     // Pass 1: validate every entry before writing anything.
-    scan_archive(archive_path, compressed, options)?;
+    scan_archive(archive_path, compressed, options, progress)?;
 
     let file = File::open(archive_path)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
@@ -72,6 +72,9 @@ pub fn extract_archive(
     let mut last_report: u64 = 0;
 
     for entry in archive.entries()? {
+        if progress.is_cancelled() {
+            return Err(Error::Canceled);
+        }
         let mut entry = entry?;
         let rel = entry.path()?.into_owned();
         validate_relative_path(&rel)?;
@@ -196,7 +199,12 @@ pub fn extract_archive(
 }
 
 /// First pass: reject unsafe paths before writing anything.
-fn scan_archive(archive_path: &Path, compressed: bool, options: &ExtractOptions) -> Result<()> {
+fn scan_archive(
+    archive_path: &Path,
+    compressed: bool,
+    options: &ExtractOptions,
+    progress: &dyn Progress,
+) -> Result<()> {
     let file = File::open(archive_path)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let mut archive: Archive<Box<dyn Read>> = if compressed {
@@ -205,6 +213,9 @@ fn scan_archive(archive_path: &Path, compressed: bool, options: &ExtractOptions)
         Archive::new(Box::new(reader))
     };
     for entry in archive.entries()? {
+        if progress.is_cancelled() {
+            return Err(Error::Canceled);
+        }
         let entry = entry?;
         let rel = entry.path()?.into_owned();
         validate_relative_path(&rel)?;
@@ -293,6 +304,39 @@ pub fn normalize_relative(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CancelNow;
+
+    impl Progress for CancelNow {
+        fn report(&self, _event: ProgressEvent) {}
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    fn write_test_archive(path: &Path) {
+        let file = std::fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(6);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "etc/os-release", &b"ID=x\n\n"[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn cancelled_extraction_returns_canceled_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("rootfs.tar.gz");
+        write_test_archive(&archive);
+        let out = dir.path().join("out");
+        let err = extract_archive(&archive, &out, &ExtractOptions::default(), &CancelNow).unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+    }
 
     #[test]
     fn rejects_unsafe_paths() {

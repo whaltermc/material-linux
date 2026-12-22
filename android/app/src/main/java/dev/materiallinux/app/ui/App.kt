@@ -5,12 +5,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -103,7 +105,10 @@ fun MaterialLinuxApp(viewModel: AppViewModel = viewModel()) {
                 2 -> ConsoleScreen(
                     state = state,
                     onSelectInstance = viewModel::selectConsoleInstance,
-                    onRun = viewModel::runCommand,
+                    onStart = viewModel::startTerminal,
+                    onStop = viewModel::stopTerminal,
+                    onInput = viewModel::sendTerminalInput,
+                    onResize = viewModel::terminalResize,
                 )
                 else -> DesktopScreen(
                     state = state,
@@ -114,14 +119,24 @@ fun MaterialLinuxApp(viewModel: AppViewModel = viewModel()) {
 
             val busy = state.busy
             if (busy != null) {
-                BusyOverlay(text = busy)
+                BusyOverlay(
+                    text = busy,
+                    cancellable = state.busyCancellable,
+                    operation = state.operation,
+                    onCancel = viewModel::cancelOperation,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun BusyOverlay(text: String) {
+private fun BusyOverlay(
+    text: String,
+    cancellable: Boolean,
+    operation: dev.materiallinux.app.OperationStatus?,
+    onCancel: () -> Unit,
+) {
     Box(
         modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)),
         contentAlignment = Alignment.Center,
@@ -138,20 +153,74 @@ private fun BusyOverlay(text: String) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxSize(fraction = 0.6f))
+                val fraction = operation?.fraction
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
                 Text(
                     text = text,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
                 )
-                Text(
-                    text = "Keep the app open while this runs.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
+                operation?.let { op ->
+                    val detail = buildString {
+                        append(stageLabel(op.stage))
+                        val total = op.total
+                        if (total != null && total > 0) {
+                            append(" · ").append(formatBytes(op.done)).append(" / ").append(formatBytes(total))
+                        } else if (op.done > 0) {
+                            append(" · ").append(formatBytes(op.done))
+                        }
+                        if (op.message.isNotEmpty()) append(" · ").append(op.message)
+                    }
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                if (cancellable) {
+                    Text(
+                        text = if (operation?.cancelled == true) {
+                            "Cancelling and cleaning up partial files..."
+                        } else {
+                            "Runs in the background. Pull down the notification shade to see progress, or switch apps while it works."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Button(onClick = onCancel, enabled = operation?.cancelled != true) {
+                        Text("Cancel")
+                    }
+                } else {
+                    Text(
+                        text = "Keep the app open while this runs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
     }
+}
+
+private fun stageLabel(stage: String): String = when (stage) {
+    "resolve" -> "Resolving"
+    "download" -> "Downloading"
+    "verify" -> "Verifying"
+    "extract" -> "Extracting"
+    "backup" -> "Backing up"
+    "restore" -> "Restoring"
+    "remove" -> "Removing"
+    "starting" -> "Starting"
+    else -> stage.replaceFirstChar { it.uppercase() }
 }

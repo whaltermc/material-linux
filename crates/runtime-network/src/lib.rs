@@ -135,6 +135,11 @@ pub fn download_to_file(
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
     loop {
+        if progress.is_cancelled() {
+            drop(file);
+            let _ = fs::remove_file(&part);
+            return Err(Error::Canceled);
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| Error::Http(format!("reading {url} failed: {e}")))?;

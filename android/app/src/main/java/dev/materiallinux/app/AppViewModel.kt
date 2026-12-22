@@ -2,14 +2,20 @@ package dev.materiallinux.app
 
 import android.app.Application
 import android.net.Uri
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.materiallinux.app.ui.formatBytes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -22,6 +28,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     data class UiState(
         val loading: Boolean = true,
         val busy: String? = null,
+        val busyCancellable: Boolean = false,
+        val operation: OperationStatus? = null,
         val message: String? = null,
         val info: RuntimeInfo? = null,
         val storage: StorageReport? = null,
@@ -30,13 +38,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val readiness: DesktopReadiness? = null,
         val readinessInstance: String? = null,
         val consoleInstance: String? = null,
-        val consoleOutput: String = "",
-        val consoleRunning: Boolean = false,
         val updatePlan: UpdatePlan? = null,
+        // Interactive terminal
+        val terminalInstance: String? = null,
+        val terminalRunning: Boolean = false,
+        val terminalOutput: String = "",
+        val terminalExitCode: Int? = null,
+        val terminalError: String? = null,
+        val terminalRows: Int = 24,
+        val terminalCols: Int = 80,
     )
+
+    private sealed interface TerminalAction {
+        data class Write(val bytes: ByteArray) : TerminalAction
+        data class Resize(val rows: Int, val cols: Int) : TerminalAction
+    }
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
+
+    private var activeOperationId: Long = 0L
+    private var activeSessionId: Long = 0L
+    private var terminalJob: Job? = null
+    private var terminalChannel: Channel<TerminalAction>? = null
+    private var terminalBuffer = TerminalBuffer()
+    private var terminalCarry = ByteArray(0)
 
     init {
         refresh()
@@ -88,24 +114,89 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun <T> backgroundBusy(label: String, block: () -> T, onDone: (T) -> Unit) {
+    /**
+     * Runs one blocking runtime call on an IO thread. When [cancellable] is
+     * true, a progress record is created, the foreground service keeps the
+     * process alive, progress is polled into [UiState.operation], and the
+     * overlay offers a Cancel button.
+     */
+    private fun <T> backgroundBusy(
+        label: String,
+        cancellable: Boolean,
+        block: (Long) -> T,
+        onDone: (T) -> Unit,
+    ) {
         viewModelScope.launch {
-            _state.update { it.copy(busy = label) }
-            val result = runCatching { withContext(Dispatchers.IO) { block() } }
+            val app = getApplication<Application>()
+            val opId = if (cancellable) {
+                withContext(Dispatchers.IO) { runCatching { RuntimeBridge.nativeOperationCreate() }.getOrDefault(0L) }
+            } else {
+                0L
+            }
+            activeOperationId = opId
+            _state.update { it.copy(busy = label, busyCancellable = opId > 0L, operation = null) }
+            if (opId > 0L) {
+                runCatching { RuntimeWorkService.start(app, label.substringBefore('\n')) }
+            }
+            val poller = if (opId > 0L) {
+                launch {
+                    var lastText = ""
+                    while (isActive) {
+                        delay(250)
+                        runCatching {
+                            withContext(Dispatchers.IO) { Json.operationStatus(RuntimeBridge.nativeOperationStatus(opId)) }
+                        }.onSuccess { status ->
+                            _state.update { it.copy(operation = status) }
+                            if (status.message.isNotEmpty() && status.message != lastText) {
+                                lastText = status.message
+                                RuntimeWorkService.update(app, "Material Linux: ${status.message}")
+                            }
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+            val result = runCatching { withContext(Dispatchers.IO) { block(opId) } }
+            poller?.cancel()
+            if (opId > 0L) {
+                withContext(Dispatchers.IO) { runCatching { RuntimeBridge.nativeOperationRelease(opId) } }
+                runCatching { RuntimeWorkService.stop(app) }
+            }
+            activeOperationId = 0L
+            _state.update { it.copy(busy = null, busyCancellable = false, operation = null) }
             result.onSuccess { value ->
-                _state.update { it.copy(busy = null) }
                 onDone(value)
             }.onFailure { error ->
-                _state.update { it.copy(busy = null, message = error.message ?: "Operation failed") }
+                val text = error.message ?: "Operation failed"
+                if (text.contains("cancelled", ignoreCase = true)) {
+                    _state.update { it.copy(message = "Operation cancelled. Partial files were removed.") }
+                    refresh()
+                } else {
+                    _state.update { it.copy(message = text) }
+                    if (label.startsWith("Installing") || label.startsWith("Restoring")) refresh()
+                }
             }
+        }
+    }
+
+    /** Ask the running operation to stop. The worker cleans up its partial files. */
+    fun cancelOperation() {
+        val id = activeOperationId
+        if (id == 0L) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { RuntimeBridge.nativeOperationCancel(id) } }
         }
     }
 
     fun install(distro: DistroSpec, instanceName: String) {
         val name = instanceName.trim()
         backgroundBusy(
-            label = "Installing ${distro.name} as \"$name\"...\nDownloading, verifying and extracting. This can take a few minutes.",
-            block = { Json.installedDistro(org.json.JSONObject(RuntimeBridge.nativeInstall(dataRoot, distro.id, name))) },
+            label = "Installing ${distro.name} as \"$name\"\nDownloading, verifying and extracting. This can take a few minutes.",
+            cancellable = true,
+            block = { opId ->
+                Json.installedDistro(org.json.JSONObject(RuntimeBridge.nativeInstall(dataRoot, distro.id, name, opId)))
+            },
         ) { meta ->
             _state.update { it.copy(message = "Installed ${meta.distroName} as \"${meta.name}\"") }
             refresh()
@@ -116,13 +207,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val name = instanceName.trim()
         backgroundBusy(
             label = "Restoring \"$name\" from archive...",
-            block = {
+            cancellable = true,
+            block = { opId ->
                 val app = getApplication<Application>()
                 val target = File(app.cacheDir, "restore-${System.currentTimeMillis()}.tar.gz")
                 app.contentResolver.openInputStream(uri)?.use { input ->
                     target.outputStream().use { output -> input.copyTo(output) }
                 } ?: error("Could not open the selected file")
-                val json = RuntimeBridge.nativeRestore(dataRoot, target.absolutePath, name, "")
+                val json = RuntimeBridge.nativeRestore(dataRoot, target.absolutePath, name, "", opId)
                 target.delete()
                 Json.installedDistro(org.json.JSONObject(json))
             },
@@ -133,7 +225,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun remove(instance: String) {
-        backgroundBusy(label = "Removing \"$instance\"...", block = { RuntimeBridge.nativeRemove(dataRoot, instance) }) {
+        if (_state.value.terminalInstance == instance || _state.value.consoleInstance == instance) {
+            stopTerminal()
+        }
+        backgroundBusy(
+            label = "Removing \"$instance\"...",
+            cancellable = false,
+            block = { RuntimeBridge.nativeRemove(dataRoot, instance) },
+        ) {
             _state.update {
                 it.copy(
                     message = "Removed \"$instance\". Backups are kept.",
@@ -146,7 +245,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun backup(instance: String) {
-        backgroundBusy(label = "Backing up \"$instance\"...", block = { Json.backupInfo(RuntimeBridge.nativeBackup(dataRoot, instance)) }) { info ->
+        backgroundBusy(
+            label = "Backing up \"$instance\"...",
+            cancellable = true,
+            block = { opId -> Json.backupInfo(RuntimeBridge.nativeBackup(dataRoot, instance, opId)) },
+        ) { info ->
             _state.update {
                 it.copy(message = "Backup saved to ${info.archive} (${formatBytes(info.bytes)})")
             }
@@ -155,7 +258,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun verify(instance: String) {
-        backgroundBusy(label = "Checking \"$instance\"...", block = { Json.verifyReport(RuntimeBridge.nativeVerify(dataRoot, instance)) }) { report ->
+        backgroundBusy(
+            label = "Checking \"$instance\"...",
+            cancellable = false,
+            block = { Json.verifyReport(RuntimeBridge.nativeVerify(dataRoot, instance)) },
+        ) { report ->
             val text = buildString {
                 append("rootfs: ")
                 append(if (report.rootfsPresent) "present" else "missing")
@@ -175,51 +282,204 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showUpdatePlan(instance: String) {
-        backgroundBusy(label = "Reading update command...", block = { Json.updatePlan(RuntimeBridge.nativeUpdatePlan(dataRoot, instance)) }) { plan ->
+        backgroundBusy(
+            label = "Reading update command...",
+            cancellable = false,
+            block = { Json.updatePlan(RuntimeBridge.nativeUpdatePlan(dataRoot, instance)) },
+        ) { plan ->
             _state.update { it.copy(updatePlan = plan) }
         }
     }
 
     fun selectConsoleInstance(instance: String) {
+        if (_state.value.terminalInstance != null || _state.value.terminalRunning) {
+            stopTerminal()
+        }
         _state.update { it.copy(consoleInstance = instance) }
         loadReadiness(instance)
     }
 
     fun loadReadiness(instance: String) {
-        backgroundBusy(label = "Inspecting \"$instance\"...", block = {
-            Json.desktopReadiness(RuntimeBridge.nativeDesktopReadiness(dataRoot, instance, false, false))
-        }) { report ->
+        backgroundBusy(
+            label = "Inspecting \"$instance\"...",
+            cancellable = false,
+            block = { Json.desktopReadiness(RuntimeBridge.nativeDesktopReadiness(dataRoot, instance, false, false)) },
+        ) { report ->
             _state.update { it.copy(readiness = report, readinessInstance = instance) }
         }
     }
 
-    fun runCommand(command: String) {
+    // ---------------------------------------------------------------------
+    // Interactive terminal (PTY sessions)
+    // ---------------------------------------------------------------------
+
+    fun startTerminal() {
         val instance = _state.value.consoleInstance ?: return
-        if (command.isBlank()) return
-        viewModelScope.launch {
-            _state.update { it.copy(consoleRunning = true) }
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    Json.runOutput(RuntimeBridge.nativeRunCommand(dataRoot, nativeLibDir, instance, command, 30_000))
+        stopTerminal()
+        terminalBuffer = TerminalBuffer()
+        terminalCarry = ByteArray(0)
+        val rows = _state.value.terminalRows
+        val cols = _state.value.terminalCols
+        _state.update {
+            it.copy(
+                terminalInstance = instance,
+                terminalRunning = true,
+                terminalOutput = "",
+                terminalExitCode = null,
+                terminalError = null,
+            )
+        }
+        val channel = Channel<TerminalAction>(Channel.UNLIMITED)
+        terminalChannel = channel
+        terminalJob = viewModelScope.launch {
+            val started = withContext(Dispatchers.IO) {
+                runCatching {
+                    Json.sessionStart(RuntimeBridge.nativeSessionStart(dataRoot, nativeLibDir, instance, rows, cols))
                 }
             }
-            result.onSuccess { output ->
-                val text = buildString {
-                    append("$ ").append(command).append('\n')
-                    if (output.stdout.isNotEmpty()) append(output.stdout.trimEnd()).append('\n')
-                    if (output.stderr.isNotEmpty()) append(output.stderr.trimEnd()).append('\n')
-                    if (output.timedOut) append("[timed out after 30 seconds]\n")
-                    append("[exit code ${output.exitCode ?: "signal"} in ${output.durationMs} ms]")
-                }
-                _state.update { it.copy(consoleRunning = false, consoleOutput = text) }
-            }.onFailure { error ->
+            val session = started.getOrElse { error ->
+                terminalChannel = null
                 _state.update {
                     it.copy(
-                        consoleRunning = false,
-                        consoleOutput = "$ $command\n[error] ${error.message ?: "command failed"}",
+                        terminalRunning = false,
+                        terminalError = error.message ?: "Could not start the terminal",
                     )
                 }
+                return@launch
+            }
+            val id = session.sessionId
+            activeSessionId = id
+            val writer = launch(Dispatchers.IO) {
+                for (action in channel) {
+                    when (action) {
+                        is TerminalAction.Write ->
+                            runCatching {
+                                RuntimeBridge.nativeSessionWrite(id, Base64.encodeToString(action.bytes, Base64.NO_WRAP))
+                            }
+                        is TerminalAction.Resize ->
+                            runCatching { RuntimeBridge.nativeSessionResize(id, action.rows, action.cols) }
+                    }
+                }
+            }
+            try {
+                while (isActive) {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { Json.terminalRead(RuntimeBridge.nativeSessionRead(id, 200)) }
+                    }
+                    val read = result.getOrElse { error ->
+                        terminalBuffer.feed("\r\n[terminal error] ${error.message ?: "read failed"}\r\n")
+                        _state.update {
+                            it.copy(
+                                terminalRunning = false,
+                                terminalError = error.message ?: "Terminal read failed",
+                                terminalOutput = terminalBuffer.snapshot(),
+                            )
+                        }
+                        return@launch
+                    }
+                    if (read.data.isNotEmpty()) {
+                        val (text, carry) = splitUtf8(terminalCarry, read.data)
+                        terminalCarry = carry
+                        if (text.isNotEmpty()) {
+                            terminalBuffer.feed(text)
+                            _state.update { it.copy(terminalOutput = terminalBuffer.snapshot()) }
+                        }
+                    }
+                    if (read.eof) {
+                        terminalBuffer.feed("\r\n[shell exited with code ${read.exitCode ?: "?"}]\r\n")
+                        _state.update {
+                            it.copy(
+                                terminalRunning = false,
+                                terminalExitCode = read.exitCode,
+                                terminalOutput = terminalBuffer.snapshot(),
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            } finally {
+                channel.close()
+                writer.cancel()
+                terminalChannel = null
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { RuntimeBridge.nativeSessionClose(id) }
+                }
+                if (activeSessionId == id) activeSessionId = 0L
             }
         }
     }
+
+    /** Send text to the guest terminal. A trailing "\r" acts as Enter. */
+    fun sendTerminalInput(text: String) {
+        if (text.isEmpty()) return
+        terminalChannel?.trySend(TerminalAction.Write(text.toByteArray(Charsets.UTF_8)))
+    }
+
+    /** Tell the guest terminal its new size (rows x columns). */
+    fun terminalResize(rows: Int, cols: Int) {
+        val r = rows.coerceIn(2, 500)
+        val c = cols.coerceIn(10, 500)
+        if (_state.value.terminalRows == r && _state.value.terminalCols == c) return
+        _state.update { it.copy(terminalRows = r, terminalCols = c) }
+        if (activeSessionId != 0L) {
+            terminalChannel?.trySend(TerminalAction.Resize(r, c))
+        }
+    }
+
+    /** Stop the running terminal session (kills the guest shell). */
+    fun stopTerminal() {
+        val id = activeSessionId
+        if (id != 0L) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { RuntimeBridge.nativeSessionStop(id) } }
+        } else {
+            terminalJob?.cancel()
+            terminalJob = null
+            terminalChannel?.close()
+            terminalChannel = null
+        }
+    }
+
+    override fun onCleared() {
+        val sessionId = activeSessionId
+        val opId = activeOperationId
+        val app = getApplication<Application>()
+        Thread {
+            if (sessionId != 0L) runCatching { RuntimeBridge.nativeSessionClose(sessionId) }
+            if (opId != 0L) {
+                runCatching { RuntimeBridge.nativeOperationCancel(opId) }
+            }
+            runCatching { RuntimeWorkService.stop(app) }
+        }.start()
+        super.onCleared()
+    }
+}
+
+/**
+ * Split [chunk] (with bytes carried over from the previous chunk) into the
+ * longest decodable UTF-8 prefix and the incomplete trailing bytes.
+ */
+private fun splitUtf8(carry: ByteArray, chunk: ByteArray): Pair<String, ByteArray> {
+    val bytes = carry + chunk
+    var cut = bytes.size
+    var i = bytes.size - 1
+    var checked = 0
+    while (i >= 0 && checked < 4) {
+        val b = bytes[i].toInt() and 0xFF
+        if (b and 0xC0 == 0x80) {
+            i--
+            checked++
+            continue
+        }
+        val need = when {
+            b and 0xE0 == 0xC0 -> 2
+            b and 0xF0 == 0xE0 -> 3
+            b and 0xF8 == 0xF0 -> 4
+            else -> 1
+        }
+        val have = bytes.size - i
+        if (have < need) cut = i
+        break
+    }
+    val text = String(bytes, 0, cut, Charsets.UTF_8)
+    return text to bytes.copyOfRange(cut, bytes.size)
 }

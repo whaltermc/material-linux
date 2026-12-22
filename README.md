@@ -8,11 +8,12 @@ in a Material You Android app written in Kotlin and Jetpack Compose. The core
 runtime is written in Rust.
 
 > **Honest status:** this repository contains a working **runtime foundation**
-> (Milestone 1) and a working **distribution manager** (Milestone 2). The
-> desktop compositor, GPU display bridge, input bridge, audio bridge and
-> external display support are **not implemented** (Milestones 3-6). The
-> runtime never claims that a Linux kernel boots: it runs Linux
-> *userspace* on the kernel that Android already runs.
+> (Milestone 1), a working **distribution manager** (Milestone 2) and
+> **interactive sessions** (Milestone 3: PTY terminal, progress and cancel,
+> foreground service). The desktop compositor, GPU display bridge, input
+> bridge, audio bridge and external display support are **not implemented**
+> (Milestones 4-7). The runtime never claims that a Linux kernel boots: it
+> runs Linux *userspace* on the kernel that Android already runs.
 
 ## What works today
 
@@ -24,11 +25,13 @@ runtime is written in Rust.
 | HTTPS download with pinned SHA-256 | Implemented, unit tested | Checksums of all three catalog archives verified by download |
 | Distribution manager: Arch, Debian, Ubuntu | Implemented, unit tested | Install, list, verify, backup, restore, remove, update plan, storage report |
 | Run commands in an instance | Implemented, tested on host | Via `/bin/sh -c`, clean environment, timeout, exit code |
+| Interactive terminal (PTY) | Implemented, tested on host | Console tab and CLI `shell`; real pseudo-terminal with job control, Ctrl-C and resize |
+| Progress and cancellation | Implemented, unit tested on host | Polled progress; download, extraction and backup stop cleanly on cancel |
+| Foreground service for long work | Implemented, builds in APK | Keeps installs, backups and restores alive in the background; not yet run on a device |
 | Android app (Compose, Material 3, dynamic color) | Builds to a debug APK | Not yet run on a physical device |
 | JNI bridge | Builds for `arm64-v8a` | `libmaterial_linux_rt.so` is in the APK |
-| Desktop compositor / Wayland bridge | **Not implemented** | Milestones 3-4 |
-| Touch, keyboard, mouse, audio, external display | **Not implemented** | Milestone 5 |
-| Interactive terminal (PTY) | **Not implemented** | The Console tab runs one command and shows the output |
+| Desktop compositor / Wayland bridge | **Not implemented** | Milestones 4-5 |
+| Touch, keyboard, mouse, audio, external display | **Not implemented** | Milestone 6 |
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the complete list, including
 what was not tested.
@@ -41,13 +44,13 @@ crates/
   runtime-core              errors, data layout, hashing, progress events
   runtime-network           HTTPS downloads, SHA-256 verification
   runtime-filesystem        safe archive extraction, backups, directory helpers
-  runtime-process           PRoot / chroot backends, command building, process registry
+  runtime-process           PRoot / chroot backends, command building, PTY sessions, process registry
   runtime-distribution      catalog, install, backup, restore, remove, storage
   runtime-session           guest environment, session spec, desktop readiness report
   runtime-graphics          GPU capability model and render-path policy (planning only)
   runtime-input             input mapping model (stored preference, no bridge yet)
   runtime-audio             audio bridge plan (planning only)
-  runtime-android           JNI bridge (the only crate that depends on JNI)
+  runtime-android           JNI bridge: operations, PTY sessions, Base64 (the only crate that depends on JNI)
   rt-cli                    `material-linux-rt` command line tool (host testing and debugging)
 android/                    Android app (Kotlin, Compose, Material 3)
 scripts/                    fetch PRoot files, build the runtime, build the APK
@@ -114,7 +117,9 @@ static proot-me build and the Ubuntu amd64 base rootfs.
 
 CLI commands: `info`, `catalog`, `install`, `import`, `list`, `remove`,
 `storage`, `backup`, `restore`, `verify`, `readiness`, `update-plan`, `run`,
-`gpu-policy`, `audio-plan`.
+`shell`, `gpu-policy`, `audio-plan`. `shell <name>` opens an interactive
+pseudo-terminal session; Ctrl-C during `install`/`restore`/`backup` cancels
+the operation cleanly.
 
 ## Tests
 
@@ -134,15 +139,19 @@ Four screens:
 - **Distros**: installed instances (backup, verify, update command, remove) and
   the catalog (Arch Linux ARM, Debian, Ubuntu Base) with pinned checksums.
   Restore a `.tar.gz` backup or rootfs from the device's file picker.
-- **Console**: run one command inside an instance through PRoot and see stdout,
-  stderr, exit code and duration.
+- **Console**: start an interactive shell inside an instance on a real
+  pseudo-terminal (through PRoot). Type a command and press Enter; chips send
+  Ctrl+C, Ctrl+D, Tab, Esc and arrow keys. Output is shown in a small
+  line-based terminal view (colours are dropped, not rendered).
 - **Desktop**: device graphics and audio capability report, the render path
   the runtime would target, and a readiness report for an instance. This screen
   reports limits; it does not start a desktop.
 
 Colors come from the user's wallpaper on Android 12+ through the Material You
-dynamic color schemes. Long operations (downloads, backups) run on a background
-thread and show a progress overlay; the app must stay open while they run.
+dynamic color schemes. Long operations (install, restore, backup) run on a
+background thread with a progress overlay that shows the stage, bytes and
+fraction, plus a Cancel button. A foreground service with a notification keeps
+the work alive when the app goes to the background.
 
 ## How it runs Linux without QEMU
 

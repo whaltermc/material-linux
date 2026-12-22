@@ -60,7 +60,7 @@ fun DesktopScreen(
 
         InfoCard(title = "Desktop session", icon = Icons.Filled.Settings) {
             Text(
-                "The desktop compositor is not implemented yet. Milestones 3 and 4 cover an accelerated Wayland path and a Material You desktop shell. " +
+                "The desktop compositor is not implemented yet. Milestones 4 and 5 cover an accelerated Wayland path and a Material You desktop shell. " +
                     "This panel only inspects what is installed inside an instance.",
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -89,10 +89,11 @@ fun DesktopScreen(
         InfoCard(title = "Roadmap status", icon = Icons.Filled.Warning) {
             BulletLine("Milestone 1 — runtime foundation: PRoot process backend, filesystem layout, verified downloads", true)
             BulletLine("Milestone 2 — distribution manager: Arch Linux ARM, Debian, Ubuntu install, backup, restore, remove", true)
-            BulletLine("Milestone 3 — desktop graphics: Wayland compositor and accelerated Android display bridge", false)
-            BulletLine("Milestone 4 — desktop experience: Hyprland if compatible, otherwise a separate Material You compositor", false)
-            BulletLine("Milestone 5 — Android integration: touch, keyboard, mouse, audio, storage, external display", false)
-            BulletLine("Milestone 6 — optimization: startup, memory, GPU and input latency profiling", false)
+            BulletLine("Milestone 3 — interactive sessions: PTY terminal, progress and cancel, foreground service", true)
+            BulletLine("Milestone 4 — desktop graphics: Wayland compositor and accelerated Android display bridge", false)
+            BulletLine("Milestone 5 — desktop experience: Material You desktop shell", false)
+            BulletLine("Milestone 6 — Android integration: touch, keyboard, mouse, audio, storage, external display", false)
+            BulletLine("Milestone 7 — optimization: startup, memory, GPU and input latency profiling", false)
         }
     }
 }

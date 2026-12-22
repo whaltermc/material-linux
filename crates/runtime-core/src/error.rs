@@ -41,6 +41,9 @@ pub enum Error {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("operation cancelled")]
+    Canceled,
+
     #[error("process error: {0}")]
     Process(String),
 

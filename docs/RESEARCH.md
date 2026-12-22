@@ -167,18 +167,51 @@ Hyprland binary is present in an instance, but `can_start_desktop` is always
   there. Not implemented.
 - `runtime-input` stores and validates input mappings only.
 
-## 7. Host test result
+## 7. Interactive sessions and background work (analysis)
+
+- **Pseudo-terminal:** Linux and Android (bionic) both provide
+  `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `tcgetpgrp` and
+  `TIOCSWINSZ`. A child started with the PTY slave as stdin/stdout/stderr,
+  `setsid()` and `TIOCSCTTY` gets a controlling terminal, so the guest line
+  discipline handles echo, line editing and `Ctrl-C` (`0x03`) without extra
+  code. The app opens the PTY in its own process; no Android permission is
+  needed for a PTY.
+- **Signals through PRoot:** writing `0x03` to the master sends `SIGINT` to the
+  guest foreground process group from the kernel's terminal driver, so PRoot
+  does not need to forward Ctrl-C specially. `--kill-on-exit` ends the whole
+  guest tree when the PRoot process dies.
+- **Foreground service:** a `dataSync` foreground service with a low-importance
+  notification is the standard way to keep an app process alive during a long
+  download or extraction. Android 14+ requires the service type and the
+  `FOREGROUND_SERVICE_DATA_SYNC` permission; Android 15 adds a 6 hour per
+  24 hour limit for `dataSync`. The service is started from a visible activity,
+  which is allowed without a background-start exemption.
+- **Progress transport:** calling back into the JVM from worker threads needs a
+  cached global reference and `AttachCurrentThread`. A polled snapshot
+  (`nativeOperationStatus(id)` every 250 ms) is simpler and avoids JNI calls
+  while other JNI functions hold the environment. Terminal bytes travel as
+  Base64 inside JSON so partial UTF-8 sequences and control bytes are not
+  corrupted.
+- **Rendering terminal output:** Compose `Text` does not process ANSI escape
+  sequences. The app applies the common CSI sequences to a small line buffer
+  and drops colour sequences; a full emulator (for example a terminal widget
+  written from scratch or a VT parser library) would be needed for curses
+  programs.
+
+## 8. Host test result
 
 Verified on this x86_64 Linux host (gVisor sandbox kernel):
 
-- `cargo test --workspace`: all unit tests pass (34 tests across the crates,
-  plus argument-building and safety tests).
+- `cargo test --workspace`: all unit tests pass, including PTY tests (real
+  terminal, input and EOF, Ctrl-C, resize, terminate), cancellation tests and
+  Base64 tests.
 - `scripts/host-e2e-test.sh` with static proot-me v5.5.0 and the Ubuntu 24.04
   amd64 base rootfs: verified import, PRoot command execution (guest
   `/etc/os-release`, `uname -m`, clean `HOME`/`USER`), `resolv.conf` bind,
   writes to the guest, hard links, interactive stdio exit code forwarding,
-  timeout kill, backup, restore, run from restored instance, readiness report
-  and removal.
+  PTY `shell` session (isatty output and exit code through PRoot), timeout
+  kill, backup, restore, run from restored instance, readiness report and
+  removal.
 - Limitation of that host: the static proot-me build on this sandbox did not
   make `id` report uid 0 with `--change-id=0:0` or `-0`; user-id faking was
   therefore not verified here. Termux PRoot and proot-distro use the same

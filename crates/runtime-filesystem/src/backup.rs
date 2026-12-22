@@ -57,6 +57,11 @@ pub fn create_backup_archive(
         });
 
     for entry in walker {
+        if progress.is_cancelled() {
+            drop(builder);
+            let _ = std::fs::remove_file(&part);
+            return Err(runtime_core::Error::Canceled);
+        }
         let entry = entry.map_err(|e| {
             runtime_core::Error::Io(std::io::Error::other(format!("walking rootfs: {e}")))
         })?;

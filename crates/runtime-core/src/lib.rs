@@ -10,7 +10,7 @@ pub mod progress;
 
 pub use error::{Error, Result};
 pub use layout::{validate_instance_name, RuntimeLayout};
-pub use progress::{NoProgress, Progress, ProgressEvent, Stage};
+pub use progress::{Cancellation, NoProgress, Progress, ProgressEvent, Stage};
 
 /// Version of the runtime that is reported to the UI and stored in instance
 /// metadata.

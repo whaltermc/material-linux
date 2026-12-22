@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod command;
+pub mod pty;
 pub mod registry;
 
 pub use backend::{detect_proot_tool, is_root, prepare_chroot_mounts};
@@ -22,4 +23,5 @@ pub use command::{
     build_command, run_capture, spawn_interactive, BackendKind, Bind, ChrootPlan, CommandPlan,
     LaunchSpec, ProotTool, RunOutput,
 };
+pub use pty::{PtyRead, PtySession};
 pub use registry::{ProcessRecord, ProcessRegistry};

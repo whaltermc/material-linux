@@ -7,12 +7,35 @@
 use clap::{Parser, Subcommand};
 use runtime_core::{Progress, ProgressEvent, RuntimeLayout};
 use runtime_distribution::DistributionManager;
-use runtime_process::{detect_proot_tool, run_capture, spawn_interactive, BackendKind, ProotTool};
+use runtime_process::{
+    detect_proot_tool, run_capture, spawn_interactive, BackendKind, LaunchSpec, ProotTool, PtyRead,
+    PtySession,
+};
 use runtime_session::{build_shell_spec, inspect_desktop_readiness, HostDesktopRequirements, ShellRequest};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Set by the SIGINT handler so long operations can stop cleanly.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// Set by the SIGWINCH handler so the PTY can be resized.
+static RESIZED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_signal: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_window_change(_signal: libc::c_int) {
+    RESIZED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handler(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    unsafe {
+        libc::signal(signal, handler as libc::sighandler_t);
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "material-linux-rt", version, about = "Material Linux runtime CLI")]
@@ -105,6 +128,17 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Start an interactive shell on a pseudo-terminal: shell <name> [-- command...].
+    Shell {
+        name: String,
+        #[arg(long, default_value = "proot")]
+        backend: String,
+        #[arg(long, default_value = "/root")]
+        cwd: String,
+        /// Command to run instead of the default login shell.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Evaluate the graphics render-path policy for a capabilities JSON string.
     GpuPolicy { caps_json: String },
     /// Evaluate the audio plan for a capabilities JSON string.
@@ -126,6 +160,10 @@ impl StderrProgress {
 }
 
 impl Progress for StderrProgress {
+    fn is_cancelled(&self) -> bool {
+        INTERRUPTED.load(Ordering::SeqCst)
+    }
+
     fn report(&self, event: ProgressEvent) {
         let stage_name = format!("{:?}", event.stage);
         let stage_changed = {
@@ -230,6 +268,17 @@ fn main() {
     let manager = DistributionManager::new(&data_root);
     let tool = resolve_tool(&cli);
     let progress = StderrProgress::new();
+    // Ctrl-C cancels long operations instead of killing the CLI mid-write.
+    if matches!(
+        &cli.command,
+        Commands::Install { .. }
+            | Commands::Import { .. }
+            | Commands::Restore { .. }
+            | Commands::Backup { .. }
+            | Commands::Remove { .. }
+    ) {
+        install_signal_handler(libc::SIGINT, on_interrupt);
+    }
 
     match &cli.command {
         Commands::Info => {
@@ -352,6 +401,33 @@ fn main() {
                 }
             }
         }
+        Commands::Shell {
+            name,
+            backend,
+            cwd,
+            command,
+        } => {
+            let backend = match backend.as_str() {
+                "proot" => BackendKind::Proot,
+                "chroot" => BackendKind::Chroot,
+                other => {
+                    eprintln!("error: unknown backend '{other}' (use proot or chroot)");
+                    std::process::exit(2);
+                }
+            };
+            let mut req = ShellRequest::new(&data_root, name);
+            req.command = command.clone();
+            req.cwd = cwd.clone();
+            req.tool = tool;
+            req.backend = backend;
+            match build_shell_spec(&req) {
+                Ok(spec) => run_pty_session(spec, name),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::GpuPolicy { caps_json } => match serde_json::from_str(caps_json) {
             Ok(caps) => print_json(&runtime_graphics::select_render_path(&caps)),
             Err(e) => {
@@ -368,4 +444,112 @@ fn main() {
         },
     }
     let _ = std::io::stderr().flush();
+}
+
+/// Original terminal settings, restored when the shell exits.
+struct RawMode {
+    original: libc::termios,
+}
+
+impl RawMode {
+    fn enable(fd: libc::c_int) -> Option<Self> {
+        if unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return None;
+        }
+        let mut raw = original;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(fd, libc::TCSANOW, &raw);
+        }
+        Some(Self { original })
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+fn terminal_size() -> (u16, u16) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_row > 0 && ws.ws_col > 0 {
+        (ws.ws_row, ws.ws_col)
+    } else {
+        (24, 80)
+    }
+}
+
+/// Run an interactive PTY session: forward terminal input and output and keep
+/// the guest terminal size in sync with the host terminal.
+fn run_pty_session(spec: LaunchSpec, instance: &str) -> ! {
+    let (rows, cols) = terminal_size();
+    let session = match PtySession::spawn(&spec, rows, cols) {
+        Ok(session) => Arc::new(Mutex::new(session)),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let pid = session.lock().unwrap().pid();
+    let registry = runtime_process::ProcessRegistry::new(spec.tmp_dir.parent().unwrap_or(Path::new("/tmp")).join("runs"));
+    let _ = registry.register(pid, instance, &spec.argv.join(" "));
+    install_signal_handler(libc::SIGWINCH, on_window_change);
+    let _raw = RawMode::enable(0);
+
+    // Forward host stdin to the guest terminal.
+    let input_session = Arc::clone(&session);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    // End of piped input: send Ctrl-D so the guest shell sees EOF.
+                    let _ = input_session.lock().unwrap().write_input(&[0x04]);
+                    break;
+                }
+                Ok(n) => {
+                    if input_session.lock().unwrap().write_input(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut stdout = std::io::stdout();
+    let code = loop {
+        if RESIZED.swap(false, Ordering::SeqCst) {
+            let (rows, cols) = terminal_size();
+            let _ = session.lock().unwrap().resize(rows, cols);
+        }
+        let read = session.lock().unwrap().read(Duration::from_millis(100));
+        match read {
+            Ok(PtyRead::Data(bytes)) => {
+                let _ = stdout.write_all(&bytes);
+                let _ = stdout.flush();
+            }
+            Ok(PtyRead::Timeout) => {}
+            Ok(PtyRead::Eof) => {
+                let code = session.lock().unwrap().wait().unwrap_or(1);
+                break code;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                break 1;
+            }
+        }
+    };
+    let _ = registry.unregister(pid);
+    drop(_raw);
+    std::process::exit(code);
 }

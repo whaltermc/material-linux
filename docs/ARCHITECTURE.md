@@ -7,7 +7,7 @@ does not emulate a CPU (no QEMU) and does not boot a second kernel. The guest
 is a directory tree (the root filesystem) plus processes that PRoot makes see
 that tree as `/`.
 
-Non-goals for Milestones 1-2 (this code base):
+Non-goals for Milestones 1-3 (this code base):
 
 - Booting a Linux kernel or an init system as PID 1.
 - Kernel namespaces, cgroups, real mounts or real `chroot` without root.
@@ -26,7 +26,7 @@ runtime-android (cdylib libmaterial_linux_rt.so)
    │        │                      │                      (HTTPS + SHA-256)
    │        │                      └──► runtime-filesystem (extract, backup)
    │        ▼
-   ├── runtime-process (PRoot / chroot command plans, capture, registry)
+   ├── runtime-process (PRoot / chroot command plans, PTY sessions, capture, registry)
    ├── runtime-graphics (capability policy; planning only)
    ├── runtime-audio (bridge plan; planning only)
    └── runtime-core (errors, layout, hashing, progress)
@@ -45,14 +45,14 @@ on a normal Linux host.
 | `runtime-core` | Error type, `RuntimeLayout` (data folders), SHA-256 helpers, progress events | No |
 | `runtime-network` | HTTPS download with streaming SHA-256 and size check, `.part` file rename on success, `SHA256SUMS` parsing | No |
 | `runtime-filesystem` | Two-pass safe tar extraction, backup archive creation, directory size and read-only-safe deletion | No |
-| `runtime-process` | `LaunchSpec` → `CommandPlan`, PRoot argument construction, chroot pre-exec hook, spawn/capture/wait with timeout, process registry | Uses `libc` for signals and chroot |
+| `runtime-process` | `LaunchSpec` → `CommandPlan`, PRoot argument construction, chroot pre-exec hook, spawn/capture/wait with timeout, PTY sessions (`PtySession`), process registry | Uses `libc` for signals, PTYs and chroot |
 | `runtime-distribution` | Pinned catalog, install/import, backup/restore, remove, verify, update plan, storage report, `resolv.conf` generation | No |
 | `runtime-session` | Builds the guest environment and bind list, inspects desktop readiness | No |
 | `runtime-graphics` | `GpuCapabilities` → `RenderDecision` policy; `COMPOSITOR_IMPLEMENTED = false` | No |
 | `runtime-input` | `InputMapping` preference model with validation and JSON storage | No |
 | `runtime-audio` | `AudioCapabilities` → `AudioPlan`; `AUDIO_BRIDGE_IMPLEMENTED = false` | No |
-| `runtime-android` | JNI functions `Java_dev_materiallinux_app_RuntimeBridge_native*` | JNI |
-| `rt-cli` | Host CLI: `info`, `catalog`, `install`, `import`, `list`, `remove`, `storage`, `backup`, `restore`, `verify`, `readiness`, `update-plan`, `run`, `gpu-policy`, `audio-plan` | No |
+| `runtime-android` | JNI functions `Java_dev_materiallinux_app_RuntimeBridge_native*`; operation progress/cancel registry; PTY session registry; Base64 codec | JNI |
+| `rt-cli` | Host CLI: `info`, `catalog`, `install`, `import`, `list`, `remove`, `storage`, `backup`, `restore`, `verify`, `readiness`, `update-plan`, `run`, `shell`, `gpu-policy`, `audio-plan` | No |
 
 ## Data layout
 
@@ -122,8 +122,19 @@ The session crate builds a `LaunchSpec`:
 
 `run_capture` spawns the process with piped stdout/stderr, reads both on
 threads (1 MiB cap each), polls `try_wait`, and kills the process on timeout.
-`spawn_interactive` inherits the terminal streams (used by the CLI). Both
-report `exit_code`, `success`, `timed_out`, `stdout`, `stderr`, `duration_ms`.
+`spawn_interactive` inherits the terminal streams. Both report `exit_code`,
+`success`, `timed_out`, `stdout`, `stderr`, `duration_ms`.
+
+`PtySession` runs a launch spec on a new pseudo-terminal (`posix_openpt` +
+`grantpt` + `unlockpt` + `ptsname`). The child gets the slave as stdin/stdout/
+stderr, calls `setsid()` and makes it the controlling terminal
+(`TIOCSCTTY`), so it is a real terminal: line editing, job control, `Ctrl-C`,
+`isatty()` and `TIOCSWINSZ` resize (`SIGWINCH`) work. `read(timeout)` polls the
+master and returns data, timeout or EOF; `write_input` sends keystrokes;
+`terminate` signals the foreground process group and the session leader.
+`--kill-on-exit` makes PRoot end the whole guest tree. The CLI `shell`
+command and the Android Console tab use it; Ctrl-C is forwarded as the byte
+`0x03`, not as a host signal.
 
 The chroot backend uses `pre_exec` to call `chroot`, `chdir`, `setgid`,
 `setuid`; system directories are bind-mounted onto the rootfs with `mount(2)`
@@ -149,8 +160,33 @@ before spawning. It requires real root or equivalent privileges; never
   `nativeRunCommand`, `nativeDesktopReadiness`, `nativeGpuDecision`,
   `nativeAudioPlan`. Errors are thrown as `RuntimeException` with the message
   from `runtime_core::Error`.
-- Calls block; the app runs them in `Dispatchers.IO`. There is no live
-  progress callback in JNI yet; the app shows an indeterminate overlay.
+- Calls block; the app runs them in `Dispatchers.IO`.
+- Progress and cancel: `nativeOperationCreate` returns an id that is passed
+  to `nativeInstall`, `nativeRestore` and `nativeBackup`. A `Progress`
+  implementation stores the latest event (`stage`, `done`, `total`, `message`,
+  `fraction`, `cancelled`) in a process-wide registry; the app polls
+  `nativeOperationStatus(id)` from another coroutine and calls
+  `nativeOperationCancel(id)` for the Cancel button. Download, extraction and
+  backup check `Progress::is_cancelled()` between small units of work, remove
+  their `.part` files and return `Error::Canceled`. `nativeOperationRelease`
+  removes the record.
+- Terminal sessions: `nativeSessionStart` starts the instance's login shell on
+  a PTY and returns `{session_id, pid}`. `nativeSessionRead(id, timeoutMs)`
+  blocks up to 5 seconds and returns `{data: base64, eof, exit_code, running}`;
+  output is Base64 so partial UTF-8 sequences and control bytes survive.
+  `nativeSessionWrite`, `nativeSessionResize`, `nativeSessionStop` and
+  `nativeSessionClose` control the session. Sessions live in a Rust registry
+  keyed by id.
+- The foreground service `RuntimeWorkService` (`foregroundServiceType=
+  "dataSync"`, permissions `FOREGROUND_SERVICE` and
+  `FOREGROUND_SERVICE_DATA_SYNC`) is started when an install, restore or
+  backup begins and stopped when it ends. It keeps the app process alive while
+  the work runs and shows progress in a low-importance notification. Without
+  it, Android could kill the process when the user switches apps.
+- The Console tab converts raw terminal output into lines with a small
+  renderer (`TerminalBuffer`): carriage return, line feed, backspace, tab and
+  the common CSI cursor/erase sequences are applied; colour and mode
+  sequences are dropped. It is not a full terminal emulator.
 
 ## Security model
 
@@ -168,20 +204,35 @@ before spawning. It requires real root or equivalent privileges; never
 - `resolv.conf` is regenerated before each session.
 - Chroot backend is opt-in and refuses to start without real root.
 
-## Planned Milestones 3-6 (not in this code base)
+## Milestones
 
-1. **Graphics:** an Android `SurfaceView`/`SurfaceTexture` host with EGL/Vulkan
-   external-memory or texture sharing, and a compositor process in the guest
-   that speaks Wayland to guest clients (for example `weston` with the
-   headless/Android backend, or a small custom compositor). `runtime-graphics`
-   already selects the target path from reported capabilities.
-2. **Desktop shell:** Material You shell on the Android side (launcher, dock,
-   widgets, quick settings, workspace switcher) that drives the compositor's
-   windows; Hyprland only if the compatibility checks pass on a real device.
-3. **Input:** Android `MotionEvent`/`KeyEvent` → pointer/keyboard events for
-   the compositor; input mapping model already exists in `runtime-input`.
-4. **Audio:** native AAudio/Oboe output stream plus a small PCM transport
-   (Unix socket) and a PulseAudio/PipeWire module or client in the guest.
-5. **Optimization:** measure cold start, session start, idle RSS, GPU frame
-   time and input latency on the target device (MediaTek Dimensity 1200,
-   Mali-G77 MC9).
+Implemented in this code base:
+
+- **Milestone 1 — runtime foundation:** PRoot process backend, layout, hashing,
+  verified downloads.
+- **Milestone 2 — distribution manager:** catalog, install, import, backup,
+  restore, remove, verify, update plan, storage.
+- **Milestone 3 — interactive sessions:** PTY terminal (runtime, CLI `shell`,
+  JNI sessions, Console tab), progress and cancel for install/restore/backup,
+  foreground service so long work survives backgrounding.
+
+Planned (not in this code base):
+
+1. **Milestone 4 — Graphics:** an Android `SurfaceView`/`SurfaceTexture` host
+   with EGL/Vulkan external-memory or texture sharing, and a compositor process
+   in the guest that speaks Wayland to guest clients (for example `weston` with
+   the headless/Android backend, or a small custom compositor).
+   `runtime-graphics` already selects the target path from reported
+   capabilities.
+2. **Milestone 5 — Desktop shell:** Material You shell on the Android side
+   (launcher, dock, widgets, quick settings, workspace switcher) that drives
+   the compositor's windows; Hyprland only if the compatibility checks pass on
+   a real device.
+3. **Milestone 6 — Input and Android integration:** Android
+   `MotionEvent`/`KeyEvent` → pointer/keyboard events for the compositor
+   (input mapping model already exists in `runtime-input`), audio bridge
+   (native AAudio/Oboe output stream plus a small PCM transport), shared
+   storage, external display.
+4. **Milestone 7 — Optimization:** measure cold start, session start, idle
+   RSS, GPU frame time and input latency on the target device (MediaTek
+   Dimensity 1200, Mali-G77 MC9).

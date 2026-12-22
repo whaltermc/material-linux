@@ -1,5 +1,6 @@
 package dev.materiallinux.app
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -117,6 +118,27 @@ data class DesktopReadiness(
     val dbusLaunchBinary: Boolean,
     val canStartDesktop: Boolean,
     val assessment: String,
+)
+
+data class OperationStatus(
+    val stage: String,
+    val done: Long,
+    val total: Long?,
+    val message: String,
+    val fraction: Float?,
+    val cancelled: Boolean,
+)
+
+data class SessionStart(
+    val sessionId: Long,
+    val pid: Long,
+)
+
+data class TerminalRead(
+    val data: ByteArray,
+    val eof: Boolean,
+    val exitCode: Int?,
+    val running: Boolean,
 )
 
 object Json {
@@ -267,6 +289,34 @@ object Json {
             lowLatency = o.optBoolean("low_latency"),
             bridgeImplemented = o.optBoolean("bridge_implemented"),
             note = o.optString("note"),
+        )
+    }
+
+    fun operationStatus(text: String): OperationStatus {
+        val o = JSONObject(text)
+        return OperationStatus(
+            stage = o.optString("stage"),
+            done = o.optLong("done"),
+            total = o.longOrNull("total"),
+            message = o.optString("message"),
+            fraction = if (o.isNull("fraction") || !o.has("fraction")) null else o.optDouble("fraction").toFloat(),
+            cancelled = o.optBoolean("cancelled"),
+        )
+    }
+
+    fun sessionStart(text: String): SessionStart {
+        val o = JSONObject(text)
+        return SessionStart(sessionId = o.optLong("session_id"), pid = o.optLong("pid"))
+    }
+
+    fun terminalRead(text: String): TerminalRead {
+        val o = JSONObject(text)
+        val encoded = o.optString("data")
+        return TerminalRead(
+            data = if (encoded.isEmpty()) ByteArray(0) else Base64.decode(encoded, Base64.DEFAULT),
+            eof = o.optBoolean("eof"),
+            exitCode = if (o.isNull("exit_code")) null else o.optInt("exit_code"),
+            running = o.optBoolean("running"),
         )
     }
 

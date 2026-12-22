@@ -6,8 +6,8 @@
 # archive instead of using `install`.
 #
 # Checked: verified import, PRoot command execution with a clean guest
-# environment, bind-mounted resolv.conf, backup, restore, execution from the
-# restored instance, removal.
+# environment, bind-mounted resolv.conf, interactive PTY shell, backup,
+# restore, execution from the restored instance, removal.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,10 +41,10 @@ ARGS=(--data-root "$DATA" --proot "$WORK/proot")
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-echo "1/6 import"
+echo "1/7 import"
 "$CLI" "${ARGS[@]}" import "$WORK/ubuntu-amd64.tar.gz" ubuntu-test 2>/dev/null | grep -q '"distro_id": "ubuntu"' || fail "import"
 
-echo "2/6 run a command in the guest"
+echo "2/7 run a command in the guest"
 OUT=$("$CLI" "${ARGS[@]}" run ubuntu-test --capture -- /bin/sh -c 'head -1 /etc/os-release; uname -m; echo "home=$HOME user=$USER"; tail -1 /etc/resolv.conf; echo data > /root/f && cat /root/f' 2>/dev/null)
 echo "$OUT" | grep -q 'PRETTY_NAME' || fail "os-release key: $OUT"
 echo "$OUT" | grep -q 'Ubuntu 24.04.5 LTS' || fail "os-release value: $OUT"
@@ -53,7 +53,7 @@ echo "$OUT" | grep -q 'home=/root user=root' || fail "guest environment: $OUT"
 echo "$OUT" | grep -q 'nameserver 8.8.8.8' || fail "resolv.conf bind: $OUT"
 echo "$OUT" | grep -q 'data' || fail "write in rootfs: $OUT"
 
-echo "3/6 interactive stdio and exit code"
+echo "3/7 interactive stdio and exit code"
 set +e
 "$CLI" "${ARGS[@]}" run ubuntu-test -- /bin/sh -c 'echo stdio-ok; exit 7' > "$WORK/stdio.out" 2>&1
 CODE=$?
@@ -61,11 +61,19 @@ set -e
 [ "$CODE" -eq 7 ] || fail "exit code was $CODE, expected 7"
 grep -q 'stdio-ok' "$WORK/stdio.out" || fail "interactive output"
 
-echo "4/6 timeout kills the guest process"
+echo "4/7 interactive PTY shell"
+set +e
+printf 'test -t 1 && echo pty-ok-$((40+2))\nexit 5\n' | "$CLI" "${ARGS[@]}" shell ubuntu-test > "$WORK/pty.out" 2>&1
+CODE=$?
+set -e
+[ "$CODE" -eq 5 ] || fail "pty shell exit code was $CODE, expected 5"
+grep -q 'pty-ok-42' "$WORK/pty.out" || fail "pty shell output: $(cat "$WORK/pty.out")"
+
+echo "5/7 timeout kills the guest process"
 OUT=$("$CLI" "${ARGS[@]}" run ubuntu-test --capture --timeout-ms 800 -- /bin/sh -c 'sleep 10; echo never' 2>/dev/null || true)
 echo "$OUT" | grep -q '"timed_out": true' || fail "timeout: $OUT"
 
-echo "5/6 backup and restore"
+echo "6/7 backup and restore"
 BACKUP="$WORK/backup.tar.gz"
 "$CLI" "${ARGS[@]}" backup ubuntu-test --out "$BACKUP" 2>/dev/null | grep -q '"sha256"' || fail "backup"
 "$CLI" "${ARGS[@]}" verify ubuntu-test | grep -q '"rootfs_present": true' || fail "verify"
@@ -73,7 +81,7 @@ BACKUP="$WORK/backup.tar.gz"
 OUT=$("$CLI" "${ARGS[@]}" run ubuntu-copy --capture -- /bin/sh -c 'echo restored-$((40+2))' 2>/dev/null)
 echo "$OUT" | grep -q 'restored-42' || fail "run restored: $OUT"
 
-echo "6/6 readiness report never claims a desktop can start"
+echo "7/7 readiness report never claims a desktop can start"
 "$CLI" "${ARGS[@]}" readiness ubuntu-copy | grep -q '"can_start_desktop": false' || fail "readiness"
 
 "$CLI" "${ARGS[@]}" remove ubuntu-copy >/dev/null 2>&1
